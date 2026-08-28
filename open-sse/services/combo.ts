@@ -3140,6 +3140,7 @@ async function handleRoundRobinCombo({
   let globalAttempts = 0;
   let fallbackCount = 0;
   let recordedAttempts = 0;
+  const rrAttemptOrder: Array<{ provider: string; model: string }> = [];
   // #11134: operator-configurable shared attempt budget (clamped to the hard
   // cap). Defaults to MAX_GLOBAL_ATTEMPTS when unset.
   const maxGlobalAttempts = clampGlobalAttempts(config.maxGlobalAttempts);
@@ -3147,6 +3148,21 @@ async function handleRoundRobinCombo({
   // terminal message lists each distinct reason separately (see the quality path
   // and the "Done with this model" path below), mirroring handleComboChat.
   const rrOutcomes: Array<ComboErrorEntry> = [];
+
+  const buildRRComboDiag = (
+    terminalReason: string,
+    retryAfterSeconds?: number
+  ): ComboDiagnostics => ({
+    poolSize: filteredTargets.length,
+    attempted: recordedAttempts,
+    excluded: [
+      ...[...exhaustedProviders].map((p) => ({ provider: p, reason: "exhausted" })),
+      ...[...exhaustedConnections].map((c) => formatExhaustedConnectionKey(String(c))),
+    ],
+    attemptOrder: rrAttemptOrder,
+    terminalReason,
+    recovery: buildRecoveryHint(terminalReason, retryAfterSeconds),
+  });
 
   // G4 (silent-stop fix): round-robin has NO global timeout — a hung model
   // (per-model timeout disabled via targetTimeoutMs: 0) would freeze the request
@@ -3283,8 +3299,13 @@ async function handleRoundRobinCombo({
               "COMBO-RR",
               `Maximum combo attempts (${maxGlobalAttempts}) exceeded. Terminating loop to prevent runaway requests.`
             );
-            return errorResponse(503, "Maximum combo retry limit reached");
+            return errorResponseWithComboDiagnostics(
+              503,
+              "Maximum combo retry limit reached",
+              buildRRComboDiag("max_attempts_exceeded")
+            );
           }
+          rrAttemptOrder.push({ provider: provider ?? "unknown", model: modelStr });
           if (retry > 0) {
             log.info(
               "COMBO-RR",

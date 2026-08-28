@@ -610,6 +610,15 @@ export function shouldGenerateUniversalHandoff(options: {
   if (!options.previousModel) return "skip";
   if (options.previousModel === options.currentModel) return "skip";
 
+  const allowlist = options.universalConfig.providerAllowlist;
+  if (Array.isArray(allowlist) && allowlist.length > 0) {
+    const targetModel = options.universalConfig.handoffModel || options.currentModel;
+    const provider = (targetModel.includes("/") ? targetModel.split("/")[0] : targetModel).toLowerCase();
+    if (!allowlist.includes(provider)) {
+      return "skip";
+    }
+  }
+
   // Check if handoff already exists for this session/combo
   if (options.sessionId) {
     const existing = getHandoff(options.sessionId, options.comboName);
