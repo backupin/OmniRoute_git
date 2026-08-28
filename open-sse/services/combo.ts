@@ -70,7 +70,6 @@ import { resolveProviderId } from "../../src/shared/constants/providers.ts";
 import * as semaphore from "./rateLimitSemaphore.ts";
 import { getCircuitBreaker } from "../../src/shared/utils/circuitBreaker";
 import { parseModel } from "./model.ts";
-import { rejectRetiredAutoComboCandidates } from "./modelLifecycle.ts";
 import { createComboContext } from "./combo/context.ts";
 import { phaseComboSetup } from "./combo/comboSetup.ts";
 import { checkCredentialGate, logCredentialSkip } from "./credentialGate.ts";
@@ -628,14 +627,11 @@ export async function buildAutoCandidates(
     })
   );
 
-  // Filter out candidates whose model is hidden by the user in the dashboard,
-  // then drop vendor-retired ids so auto-combo cannot pick them (#11625).
-  return rejectRetiredAutoComboCandidates(
-    candidates.filter((c) => {
-      const hiddenModels = hiddenModelsMap.get(c.provider);
-      return !hiddenModels?.has(c.model);
-    })
-  );
+  // Filter out candidates whose model is hidden by the user in the dashboard
+  return candidates.filter((c) => {
+    const hiddenModels = hiddenModelsMap.get(c.provider);
+    return !hiddenModels?.has(c.model);
+  });
 }
 
 // Context-cache pin health gate — moved to combo/dispatchPrelude.ts alongside the
@@ -1602,7 +1598,8 @@ async function handleComboChatInner({
                 lastModel,
                 modelStr,
                 `Model routing: ${lastModel} → ${modelStr}`,
-                existingHandoff
+                existingHandoff,
+                universalHandoffConfig.relayMode
               );
             }
           }
@@ -3143,6 +3140,7 @@ async function handleRoundRobinCombo({
   let globalAttempts = 0;
   let fallbackCount = 0;
   let recordedAttempts = 0;
+  const rrAttemptOrder: Array<{ provider: string; model: string }> = [];
   // #11134: operator-configurable shared attempt budget (clamped to the hard
   // cap). Defaults to MAX_GLOBAL_ATTEMPTS when unset.
   const maxGlobalAttempts = clampGlobalAttempts(config.maxGlobalAttempts);
@@ -3150,6 +3148,21 @@ async function handleRoundRobinCombo({
   // terminal message lists each distinct reason separately (see the quality path
   // and the "Done with this model" path below), mirroring handleComboChat.
   const rrOutcomes: Array<ComboErrorEntry> = [];
+
+  const buildRRComboDiag = (
+    terminalReason: string,
+    retryAfterSeconds?: number
+  ): ComboDiagnostics => ({
+    poolSize: filteredTargets.length,
+    attempted: recordedAttempts,
+    excluded: [
+      ...[...exhaustedProviders].map((p) => ({ provider: p, reason: "exhausted" })),
+      ...[...exhaustedConnections].map((c) => formatExhaustedConnectionKey(String(c))),
+    ],
+    attemptOrder: rrAttemptOrder,
+    terminalReason,
+    recovery: buildRecoveryHint(terminalReason, retryAfterSeconds),
+  });
 
   // G4 (silent-stop fix): round-robin has NO global timeout — a hung model
   // (per-model timeout disabled via targetTimeoutMs: 0) would freeze the request
@@ -3289,22 +3302,10 @@ async function handleRoundRobinCombo({
             return errorResponseWithComboDiagnostics(
               503,
               "Maximum combo retry limit reached",
-              {
-                poolSize: modelCount,
-                attempted: globalAttempts,
-                excluded: [
-                  ...[...exhaustedProviders].map((p) => ({ provider: p, reason: "exhausted" })),
-                  ...[...exhaustedConnections].map((c) => formatExhaustedConnectionKey(String(c))),
-                ],
-                attemptOrder: rrOutcomes.map((o) => ({
-                  provider: o.model.split("/")[0] || "unknown",
-                  model: o.model,
-                })),
-                terminalReason: "max_attempts_exceeded",
-                recovery: buildRecoveryHint("max_attempts_exceeded"),
-              }
+              buildRRComboDiag("max_attempts_exceeded")
             );
           }
+          rrAttemptOrder.push({ provider: provider ?? "unknown", model: modelStr });
           if (retry > 0) {
             log.info(
               "COMBO-RR",
